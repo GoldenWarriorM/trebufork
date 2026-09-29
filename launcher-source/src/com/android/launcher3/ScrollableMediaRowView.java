@@ -891,16 +891,171 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         }
         android.util.Log.d("TrebuforkMedia", "row size " + oldh + " -> " + h
                 + " scroll-compensate " + delta);
-        // POST, never synchronous: onSizeChanged runs INSIDE the layout pass, and a
-        // scrollBy on a RecyclerView at that moment corrupts its draw state — the scroll
-        // offset moves but the children are not re-laid-out and not redrawn, leaving a
-        // blank desktop until the next touch re-triggers a draw (the "all icons
-        // disappear" report). A posted scrollBy runs after the layout completes: the
-        // RecyclerView applies it as a normal touch-less scroll and redraws correctly.
-        // With the per-frame height animation the deltas are a few px each, so the
-        // one-frame delay of each small step is invisible.
-        post(() -> compensateListScroll(delta));
+        // The delta is converted by mDeltaConverter on THIS frame's pre-draw — after
+        // the layout completes but BEFORE the draw, so the compensation is applied with
+        // zero delay (a posted scrollBy drew one uncompensated frame: the one-frame lag
+        // the user could feel). NEVER scroll synchronously here: onSizeChanged runs
+        // INSIDE the layout pass, and a scrollBy at that moment corrupts the RecyclerView
+        // draw state — the children are not re-laid-out and not redrawn, leaving a blank
+        // desktop until the next touch (the "all icons disappear" report).
+        mPendingDelta += delta;
+        View list = getScrollableList();
+        if (list instanceof androidx.recyclerview.widget.RecyclerView rv
+                && !mConverterInstalled) {
+            android.view.ViewTreeObserver observer = rv.getViewTreeObserver();
+            if (observer.isAlive()) {
+                observer.addOnPreDrawListener(mDeltaConverter);
+                mConverterInstalled = true;
+            }
+        }
     }
+
+    // trebufork: per-frame deltas accumulate here (during an animated grow/collapse
+    // every measure pass reports a few more px) and are converted to a scroll or a
+    // spacer by mDeltaConverter in the SAME frame they arrive.
+    private int mPendingDelta;
+    // A spacer's padding lands in a LATER layout than the frame that created it; until
+    // then a translation on the list holds the visuals, and this flag schedules the
+    // conversion (hold → scroll swap) on the first pre-draw after a layout that actually
+    // included the padding (no layout pending anymore).
+    private boolean mSpacerLayoutPending;
+    // How much of the BOTTOM spacer has already been converted to real scroll offset.
+    private int mSpacerScrolled;
+    private boolean mConverterInstalled;
+
+    /**
+     * trebufork: the same-frame converter. Runs on the pre-draw phase — after the
+     * frame's layout completes but before it is drawn — so every compensation below is
+     * pixel-exact with zero delay. Boundary cases create a padding spacer whose layout
+     * lands on the NEXT frame; a translationY holds the compensated visuals until
+     * then, and this listener stays installed for one more pre-draw to convert the
+     * hold into real scroll/padding state with no visible change at the swap.
+     */
+    private final android.view.ViewTreeObserver.OnPreDrawListener mDeltaConverter =
+            new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    if (!(getScrollableList()
+                            instanceof androidx.recyclerview.widget.RecyclerView rv)) {
+                        mPendingDelta = 0;
+                        mSpacerLayoutPending = false;
+                        mConverterInstalled = false;
+                        return true;
+                    }
+                    if (mSpacerLayoutPending) {
+                        if (rv.isLayoutRequested()) {
+                            // The spacer's padding has NOT been laid out yet (it was set
+                            // during this frame's layout phase, which already ran): keep
+                            // the translation hold one more frame — dropping it now would
+                            // draw the frame uncompensated (the partial-shift report).
+                            return true;
+                        }
+                        // A layout has included the padding: swap the visual hold for
+                        // the real state — every visible pixel is identical on both sides.
+                        mSpacerLayoutPending = false;
+                        if (mCompensationPadding > mSpacerScrolled) {
+                            rv.scrollBy(0, mCompensationPadding - mSpacerScrolled);
+                            mSpacerScrolled = mCompensationPadding;
+                        }
+                        rv.setTranslationY(0);
+                        mConverterInstalled = false;
+                        rv.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                    }
+                    if (mPendingDelta == 0) {
+                        mConverterInstalled = false;
+                        rv.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                    }
+                    int delta = mPendingDelta;
+                    mPendingDelta = 0;
+                    if (!launcherVisible()) {
+                        // Nobody sees this height change: adopt the natural layout and
+                        // drop any spacers accumulated for the visible session.
+                        resetListSpacers(rv);
+                        mConverterInstalled = false;
+                        rv.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                    }
+                    if (mListBasePaddingTop < 0) {
+                        mListBasePaddingTop = rv.getPaddingTop();
+                        mListBasePaddingBottom = rv.getPaddingBottom();
+                        mListBaseClipToPadding = rv.getClipToPadding();
+                    }
+                    // GROW: the scroll room below is consumed FIRST (same-frame
+                    // scrollBy — exact), and only the remainder that would clamp at the
+                    // bottom goes to a spacer. The old all-or-nothing boundary check
+                    // leaked the clamped part whenever the list was merely NEAR the
+                    // boundary (a partial shift of the full delta).
+                    if (delta > 0) {
+                        int viewport = rv.getHeight() - rv.getPaddingTop()
+                                - rv.getPaddingBottom();
+                        int roomBelow = rv.computeVerticalScrollRange()
+                                - rv.computeVerticalScrollOffset() - viewport;
+                        int consume = Math.min(delta, Math.max(roomBelow, 0));
+                        int remainder = delta - consume;
+                        if (consume > 0) {
+                            rv.scrollBy(0, consume);
+                        }
+                        if (remainder > 0) {
+                            mCompensationPadding += remainder;
+                            rv.setClipToPadding(false);
+                            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(),
+                                    rv.getPaddingRight(),
+                                    rv.getPaddingBottom() + remainder);
+                            mSpacerLayoutPending = true;
+                            // Hold the cumulative uncompensated growth: the padding is
+                            // invisible (below the viewport) until scrolled, so the hold
+                            // is the full spacer total minus what is already scrolled.
+                            rv.setTranslationY(
+                                    -(mCompensationPadding - mSpacerScrolled));
+                            rv.removeOnScrollListener(mCompensationSpacerHider);
+                            rv.addOnScrollListener(mCompensationSpacerHider);
+                            android.util.Log.d("TrebuforkMedia", "grow: scroll " + consume
+                                    + " + bottom spacer " + remainder);
+                            return true; // stay installed: convert after the layout
+                        }
+                        android.util.Log.d("TrebuforkMedia",
+                                "row scroll-compensate " + delta);
+                        mConverterInstalled = false;
+                        rv.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                    }
+                    // COLLAPSE: the scroll offset is consumed FIRST (content slides
+                    // down), and only the remainder that would clamp at the top goes to
+                    // a top spacer — extra top padding pushes the content DOWN instead:
+                    // the clock slides down to where the player was, the icons below
+                    // never move. The spacer is consumed imperceptibly as the user
+                    // swipes down (mTopPaddingConsumer).
+                    int roomAbove = rv.computeVerticalScrollOffset();
+                    int consume = Math.min(-delta, Math.max(roomAbove, 0));
+                    int remainder = -delta - consume;
+                    if (consume > 0) {
+                        rv.scrollBy(0, -consume);
+                    }
+                    if (remainder > 0) {
+                        mTopCompensationPadding += remainder;
+                        rv.setClipToPadding(false);
+                        rv.setPadding(rv.getPaddingLeft(),
+                                rv.getPaddingTop() + remainder,
+                                rv.getPaddingRight(), rv.getPaddingBottom());
+                        mSpacerLayoutPending = true;
+                        // The padding does the cumulative visible work once its layout
+                        // lands; the hold bridges exactly the current frame's remainder.
+                        rv.setTranslationY(remainder);
+                        rv.removeOnScrollListener(mTopPaddingConsumer);
+                        rv.addOnScrollListener(mTopPaddingConsumer);
+                        android.util.Log.d("TrebuforkMedia", "collapse: scroll " + consume
+                                + " + top spacer " + remainder);
+                        return true; // stay installed: drop the hold after the layout
+                    }
+                    android.util.Log.d("TrebuforkMedia",
+                            "row scroll-compensate " + delta);
+                    mConverterInstalled = false;
+                    rv.getViewTreeObserver().removeOnPreDrawListener(this);
+                    return true;
+                }
+            };
 
     // trebufork: extra scroll-range padding currently added to the list while the row
     // changed size at a scroll boundary (see compensateListScroll): mCompensationPadding
@@ -980,71 +1135,16 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
                 }
             };
 
-    /**
-     * trebufork: scrolls the list so the elements BELOW the row keep their screen
-     * positions after the row's height changed by delta (content moves up when the row
-     * grows, down when it collapses). At a scroll BOUNDARY a plain scrollBy clamps and
-     * the elements on the moving side visibly shift, so the scroll range is TEMPORARILY
-     * extended with extra padding — bottom for a growth at the end of the list, top for
-     * a collapse at the beginning (the clock slides down to where the player was, the
-     * icons below never move). Each spacer is visible only while the user stays at the
-     * boundary; the scroll listeners above/below remove it silently the moment it
-     * leaves the viewport (nothing on screen moves — it is already invisible).
-     */
-    private void compensateListScroll(int delta) {
-        View list = getScrollableList();
-        if (!(list instanceof androidx.recyclerview.widget.RecyclerView rv)) {
-            return;
-        }
-        if (!launcherVisible()) {
-            // Nobody sees this height change (the launcher is hidden): adopt the natural
-            // layout without compensation and drop any spacers accumulated for the
-            // visible session — the user returns to a clean, boundary-free desktop.
-            resetListSpacers(rv);
-            return;
-        }
-        if (mListBasePaddingTop < 0) {
-            mListBasePaddingTop = rv.getPaddingTop();
-            mListBasePaddingBottom = rv.getPaddingBottom();
-            mListBaseClipToPadding = rv.getClipToPadding();
-        }
-        // Pinned at the very bottom (only possible for a GROW — a collapse always has
-        // scroll room above): a plain scrollBy clamps at the old range and the icons
-        // below visibly shift. Expand the scroll range FIRST (extra bottom padding),
-        // let the new range take effect in a layout pass, and only THEN scroll — a
-        // scrollBy issued in the same frame as setPadding clamps against the OLD range.
-        if (delta > 0 && !rv.canScrollVertically(1)) {
-            mCompensationPadding += delta;
-            rv.setClipToPadding(false);
-            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(),
-                    rv.getPaddingRight(), rv.getPaddingBottom() + delta);
-            rv.removeOnScrollListener(mCompensationSpacerHider);
-            rv.addOnScrollListener(mCompensationSpacerHider);
-            android.util.Log.d("TrebuforkMedia", "scroll range expanded by " + delta);
-            rv.post(() -> rv.scrollBy(0, delta));
-            return;
-        }
-        // Pinned at the top (only possible for a COLLAPSE): a negative scrollBy clamps
-        // at zero and the icons below move up. Push the content DOWN with extra top
-        // padding instead: the clock slides down toward where the player was, the icons
-        // below stay exactly where they are. No scroll is needed — the padding lands in
-        // the same layout pass as the row's new height. The spacer is consumed
-        // imperceptibly as the user swipes down (mTopPaddingConsumer).
-        if (delta < 0 && !rv.canScrollVertically(-1)) {
-            mTopCompensationPadding += -delta;
-            rv.setClipToPadding(false);
-            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop() - delta,
-                    rv.getPaddingRight(), rv.getPaddingBottom());
-            rv.removeOnScrollListener(mTopPaddingConsumer);
-            rv.addOnScrollListener(mTopPaddingConsumer);
-            android.util.Log.d("TrebuforkMedia", "top spacer +" + (-delta));
-            return;
-        }
-        rv.scrollBy(0, delta);
-    }
+
 
     /** trebufork: drops both spacers and restores the list's original padding/clip. */
     private void resetListSpacers(androidx.recyclerview.widget.RecyclerView rv) {
+        // Cancel anything the same-frame converter still owes: pending deltas and a
+        // held translation would otherwise surface on a desktop nobody expects.
+        mPendingDelta = 0;
+        mSpacerLayoutPending = false;
+        mSpacerScrolled = 0;
+        rv.setTranslationY(0);
         if (mCompensationPadding == 0 && mTopCompensationPadding == 0) {
             return;
         }
