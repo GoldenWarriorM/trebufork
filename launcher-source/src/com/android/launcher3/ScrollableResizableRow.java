@@ -33,4 +33,12 @@ public interface ScrollableResizableRow {
 
     /** Sets the horizontal position (0..1 of the free space). */
     void setPositionX(float positionX);
+
+    /**
+     * trebufork: marks the start/end of a live resize gesture on this row. While true, the
+     * media row's pinned layout height follows the gesture instead of waiting for an
+     * invisible settle (widgets always resized live, so their implementation is empty).
+     */
+    default void setLiveResize(boolean active) {
+    }
 }

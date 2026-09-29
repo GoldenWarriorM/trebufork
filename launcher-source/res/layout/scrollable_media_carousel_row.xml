@@ -31,6 +31,29 @@
 
     </com.android.launcher3.ScrollableMediaScrollView>
 
+    <!-- trebufork: the "no active players" placeholder. Shown when the session list is
+         empty: the row keeps its place on the desktop (and its long-press menu) but the
+         dead card space is replaced by a compact strip. The carousel and this stub are
+         never visible together (visibility is swapped in code); measured and laid out
+         manually in onMeasure/onLayout like the scroll view above. -->
+    <TextView
+        android:id="@+id/scrollable_media_empty_stub"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:visibility="gone"
+        android:gravity="center"
+        android:paddingTop="16dp"
+        android:paddingBottom="16dp"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:minHeight="48dp"
+        android:fontFamily="variable-body-medium"
+        android:textSize="14sp"
+        android:textColor="@color/scrollable_media_on_background"
+        android:text="@string/scrollable_media_no_active_players"
+        android:background="@drawable/scrollable_media_outline_layout_bg" />
+
     <!-- Carousel page indicator (SystemUI media_page_indicator): animated dots shown
          only when more than one player is active; overlaid at the card's bottom edge
          (positioned in code, like the shade overlays it on the card). -->

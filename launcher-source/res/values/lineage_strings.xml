@@ -64,6 +64,7 @@
 
     <!-- Scrollable home: desktop -->
     <string name="scrollable_desktop_remove">Remove</string>
+    <string name="scrollable_media_no_active_players">No active players</string>
     <string name="scrollable_desktop_reorder">Reorder</string>
     <string name="scrollable_desktop_done">Done</string>
     <string name="trebufork_add_to_desktop">Add to home screen</string>

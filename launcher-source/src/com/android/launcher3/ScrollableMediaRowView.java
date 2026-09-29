@@ -15,6 +15,9 @@
  */
 package com.android.launcher3;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
@@ -23,14 +26,10 @@ import android.util.AttributeSet;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.AnimationUtils;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.animation.ValueAnimator;
-import android.view.animation.AnimationUtils;
-import android.animation.Animator;
-import android.animation.AnimatorInflater;
-import android.animation.AnimatorListenerAdapter;
-import android.animation.AnimatorSet;
+import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 
@@ -54,7 +53,13 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
     private final ScrollableMediaScrollView mScrollView;
     private final LinearLayout mCardContent;
     private final ScrollableMediaPageIndicator mPageIndicator;
+    private final TextView mEmptyStub;
     private final ScrollableMediaCarouselScrollHandler mScrollHandler;
+    // trebufork: the "no active players" placeholder (scrollable_media_empty_stub). Shown
+    // in place of the carousel when the session list is empty — the dead card space the
+    // user reported is replaced by a compact strip; hidden while the user is away from
+    // home (launcherVisible() == false) so the desktop they return to has no media row
+    // content at all (see onMeasure / onLayout / updatePlaceholderVisibility).
 
     @Nullable
     private ScrollableMediaController mSource;
@@ -71,21 +76,30 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
     private MediaSession.Token mVisibleCardToken;
     // True while a rebuild is in progress, so listener callbacks don't recurse.
     private boolean mRebuilding;
-    // True while a rebuild is deferred until the launcher leaves its transition.
-    private boolean mDeferredRebuild;
-    // trebufork: a height change was deferred (frozen for an app launch, the background
-    // settle could not run because a stopped window gets no traversals) and must be applied
-    // in ONE frame when the launcher becomes visible again — no leftover glide animation.
-    private boolean mSnapPending;
-    // trebufork: the row height measured at the last stable (focused, idle home) moment.
-    // Kept across unfocused measurements so a session appearing/disappearing mid-launch
-    // cannot change the row size and shift the desktop or the animating app window.
-    // -1 until the first stable measurement.
-    private int mLastStableHeight = -1;
-    // trebufork: in-flight height animation (expand/collapse at idle home). While running,
-    // onMeasure reports the animated value instead of jumping to the new height in one frame.
+    // trebufork: a card-SET change was deferred because a launcher TRANSITION is in
+    // flight (an app-open/home/swipe animation moves the desktop); it is applied as soon
+    // as the transition ends. Changes during recents / another app in the foreground are
+    // NOT deferred: the desktop is not visible there, so cards update invisibly.
+    private boolean mPendingRebuild;
+    // trebufork: the height the row reported at its last non-transition measure. During a
+    // launcher transition the row KEEPS this height (a relayout mid-animation would shift
+    // the animating window); the new natural height is adopted right after it ends.
+    private int mLastIdleHeight = -1;
+    // trebufork: the user is actively resizing this row (ScrollableWidgetResizeFrame):
+    // during the drag the transition pin must not swallow the live height changes.
+    private boolean mLiveResize;
+    // trebufork: in-flight height animation (grow/collapse at idle home). Every frame
+    // onMeasure reports the animated height; the per-frame onSizeChanged delta
+    // scroll-compensates the list synchronously, so the elements above the row glide
+    // and the rows below never move — no one-frame jumps.
     @Nullable
     private ValueAnimator mHeightAnimator;
+    // The height the row last REPORTED (animated or final). -1 until the first measure.
+    private int mLastAnimatedHeight = -1;
+    // The target of the RUNNING height animation, -1 when none. Guards against the
+    // per-frame requestLayout re-entering onMeasure and RESTARTING the animation from
+    // its start value every frame (that made every height change a 1-frame jump).
+    private int mAnimatedTarget = -1;
 
     // User-configurable size, persisted in ScrollableDesktopStore (same fields as widget
     // rows): width relative to the list width, height relative to the natural height.
@@ -113,6 +127,7 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         mScrollView = findViewById(R.id.scrollable_media_carousel_scroll);
         mCardContent = findViewById(R.id.scrollable_media_carousel_content);
         mPageIndicator = findViewById(R.id.scrollable_media_page_indicator);
+        mEmptyStub = findViewById(R.id.scrollable_media_empty_stub);
         mScrollHandler = new ScrollableMediaCarouselScrollHandler(mScrollView, mPageIndicator);
         // trebufork: re-measure after every completed launcher transition — covers paths
         // where window focus never left the launcher window (e.g. closing a player from
@@ -210,40 +225,93 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
     }
 
     private void rebuildCarouselWhenIdle(boolean reorderOnHomeReturn) {
-        Launcher launcher;
         try {
-            launcher = Launcher.getLauncher(getContext());
+            Launcher.getLauncher(getContext());
         } catch (ClassCastException | IllegalStateException e) {
+            // No launcher context (preview): behave normally.
             rebuildCarousel(reorderOnHomeReturn);
             return;
         }
         // trebufork: only a rebuild that CHANGES THE CARD SET moves the row height (a new
-        // card appears or an old one drops out) — that must wait for the launch/home
-        // animation so the relayout cannot shift an animating window. A PURE REORDER
-        // (same cards, new order) keeps the height: it is applied right away, so the
-        // pages are already in their final order while the home animation is still
-        // running — the reorder happens in the background, before the user sees home.
+        // card appears or an old one drops out). Such a rebuild must never run while the
+        // user can see the row: a despawning player would vanish mid-gesture (an exit/enter
+        // transition, a swipe or a height collapse in front of the user). Defer it to an
+        // INVISIBLE moment — the launcher stopped or another app is in the foreground.
+        // It is NEVER piggybacked onto the home return: the first frame back is exactly
+        // when the user is looking, so a card dropped there would vanish in front of
+        // them. The drain is safe while hidden: a stopped window's looper still runs
+        // posts, only traversals stop, so the teardown happens without a single drawn
+        // frame; whatever the drain misses settles on the next hidden moment. A pure
+        // reorder (same cards, new order) keeps the height and is still applied right
+        // away — in the background of the home transition.
         boolean setChangesPending = mSource == null
                 ? !mCardTokens.isEmpty()
                 : !hasSameCardSet(mSource.getSessionList());
-        if ((launcher.getStateManager().isInTransition()
-                || launcher.getStateManager().getState() != LauncherState.NORMAL)
-                && setChangesPending) {
-            // Defer: run the rebuild when the launch animation is done.
-            if (!mDeferredRebuild) {
-                mDeferredRebuild = true;
-                launcher.getStateManager().addStateListener(new StateManager.StateListener<LauncherState>() {
-                    @Override
-                    public void onStateTransitionComplete(LauncherState finalState) {
-                        launcher.getStateManager().removeStateListener(this);
-                        mDeferredRebuild = false;
-                        post(() -> rebuildCarousel(reorderOnHomeReturn));
-                    }
-                });
-            }
+        // trebufork: the deferral applies ONLY while a launcher TRANSITION is in flight
+        // (an app-open/home/swipe animation moves the desktop — a card set change would
+        // relayout it mid-animation). Recents and other apps in the foreground are NOT
+        // transitions: the desktop is not visible there, so cards add/remove invisibly —
+        // waiting for a moment that never comes left a zombie empty card on the desktop
+        // (the empty player the user reported right after closing an app).
+        boolean inTransition = false;
+        try {
+            inTransition = Launcher.getLauncher(getContext())
+                    .getStateManager().isInTransition();
+        } catch (ClassCastException | IllegalStateException ignored) {
+            // No launcher context (preview): behave normally.
+        }
+        if (setChangesPending && inTransition) {
+            mPendingRebuild = true;
+            post(this::runPendingRebuildIfHidden);
             return;
         }
+        mPendingRebuild = false;
         rebuildCarousel(reorderOnHomeReturn);
+    }
+
+    /**
+     * trebufork: true when the row's window is effectively visible to the user (the window
+     * is focused or the launcher activity is started). Same criterion as the background
+     * height settle in onMeasure.
+     */
+    private boolean launcherVisible() {
+        try {
+            Launcher launcher = Launcher.getLauncher(getContext());
+            return (launcher.getActivityFlags()
+                    & com.android.launcher3.BaseActivity.ACTIVITY_STATE_WINDOW_FOCUSED) != 0
+                    || launcher.isStarted();
+        } catch (ClassCastException | IllegalStateException e) {
+            // No launcher context (preview): treat as visible — never defer.
+            return true;
+        }
+    }
+
+    /**
+     * trebufork: applies a deferred card-set change once the launcher is really hidden.
+     * A stopped window's looper still runs posts, so this drain (scheduled on the deferral
+     * itself and from the focus-lost passes, see onWindowFocusChanged) tears the card down
+     * without a single drawn frame; whatever it misses stays deferred until the NEXT
+     * hidden moment — the card simply outlives its session on screen, which is exactly
+     * what the user asked for: the player never disappears in front of them.
+     */
+    private void runPendingRebuildIfHidden() {
+        if (!mPendingRebuild || mRebuilding) {
+            return;
+        }
+        // trebufork: drain as soon as the transition is over — the deferral is about
+        // animations moving the desktop, not about the user "seeing" the row.
+        boolean inTransition = false;
+        try {
+            inTransition = Launcher.getLauncher(getContext())
+                    .getStateManager().isInTransition();
+        } catch (ClassCastException | IllegalStateException ignored) {
+        }
+        if (inTransition) {
+            postDelayed(this::runPendingRebuildIfHidden, 100);
+            return;
+        }
+        mPendingRebuild = false;
+        rebuildCarousel(false);
     }
 
     /** True when the live session set matches the built card set (order-insensitive). */
@@ -275,6 +343,43 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
     }
 
     /**
+     * trebufork: swaps the carousel and the "no active players" placeholder. An empty
+     * session list (every card despawned — the rebuild deferred until an invisible moment
+     * lands here) hides the carousel and shows the compact stub instead of the dead card
+     * space; the placeholder itself is additionally hidden whenever the user is away from
+     * the desktop (launcherVisible() == false), so returning home after quitting a player
+     * in another app shows a clean desktop with no media row content at all.
+     */
+    private void updatePlaceholder(java.util.List<MediaController> sessions) {
+        boolean empty = sessions == null || sessions.isEmpty();
+        if (empty != (mEmptyStub.getVisibility() == VISIBLE)) {
+            // The placeholder/card switch changes the row's natural height: the measure
+            // below (and the scroll compensation in onSizeChanged) picks it up in the
+            // same layout pass.
+            requestLayout();
+        }
+        mEmptyStub.setVisibility(empty ? VISIBLE : GONE);
+        mScrollView.setVisibility(empty ? GONE : VISIBLE);
+        if (empty) {
+            mPageIndicator.setNumPages(0);
+        }
+        updatePlaceholderVisibility();
+    }
+
+    /**
+     * trebufork: when the user leaves the desktop while the placeholder is showing, the
+     * stub hides with it (the user asked for exactly this); when they return to an empty
+     * session list, the next rebuild shows it again. Called on focus changes and after
+     * every visibility-affecting state change.
+     */
+    private void updatePlaceholderVisibility() {
+        if (mEmptyStub.getVisibility() == VISIBLE && !launcherVisible()) {
+            mEmptyStub.setVisibility(GONE);
+            requestLayout();
+        }
+    }
+
+    /**
      * Re-anchors the carousel to the card the user is looking at (by session token), or
      * to the active (playing) player on the home-return reorder. Never an index: an index
      * anchor after a reorder would show a DIFFERENT player than the user had on screen.
@@ -293,11 +398,14 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         if (target != null) {
             int index = mCardTokens.indexOf(target.getSessionToken());
             if (index >= 0) {
-                if (index != mCarouselIndex) {
-                    mCarouselIndex = index;
-                    mVisibleCardToken = target.getSessionToken();
-                    mScrollHandler.setVisibleMediaIndex(index);
-                }
+                mCarouselIndex = index;
+                mVisibleCardToken = target.getSessionToken();
+                // trebufork: re-anchor UNCONDITIONALLY (not only when the index changed):
+                // a snap cancelled by a rebuild/gesture race used to leave the carousel
+                // parked BETWEEN pages at rest — the neighbor card then rendered past the
+                // viewport. setVisibleMediaIndex forces scrollX to the exact page
+                // boundary and defers internally when a gesture is in flight.
+                mScrollHandler.setVisibleMediaIndex(index);
                 return;
             }
         }
@@ -320,6 +428,10 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         try {
             List<MediaController> sessions = mSource == null
                     ? java.util.Collections.emptyList() : mSource.getSessionList();
+            // trebufork: empty session list -> the "no active players" placeholder replaces
+            // the whole carousel (the despawn drain lands here; see updatePlaceholder). The
+            // row keeps its desktop slot for the long-press menu; the height collapses.
+            updatePlaceholder(sessions);
             // trebufork: a rebuild with an UNCHANGED card set must not touch the carousel
             // at all: removeAllViews + re-add resets the scroll position, and the following
             // onPlayersChanged force-anchors scrollX — together they cancel a swipe that is
@@ -459,8 +571,16 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
                 }
             }
             if (sameSet) {
+                // trebufork: nothing to rebuild, but still re-anchor the scroll to the
+                // visible page's exact boundary — repairs a carousel parked mid-page by an
+                // earlier cancelled snap, without touching the child views.
+                if (!newTokens.isEmpty()) {
+                    anchorCarousel(false);
+                }
                 return;
             }
+            // trebufork: cards were built — the carousel is back, hide the stub.
+            updatePlaceholderVisibility();
             android.util.Log.d("TrebuforkMedia", "rebuild: cards=" + mCards.size()
                     + " reorder=" + reorder + " active="
                     + (activeSession == null ? "null" : activeSession.getPackageName())
@@ -629,6 +749,17 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         }
     }
 
+    /**
+     * trebufork: the user is resizing the row with the frame handles — let the pinned
+     * layout height follow the drag live (onMeasure adopts the natural height while this
+     * flag is set); on release the current size becomes the new pinned one.
+     */
+    @Override
+    public void setLiveResize(boolean active) {
+        mLiveResize = active;
+        requestLayout();
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int width = MeasureSpec.getSize(widthMeasureSpec);
@@ -665,81 +796,73 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         // The page indicator overlays the card's bottom edge; measure it too (it is
         // positioned manually in onLayout).
         mPageIndicator.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
-        int naturalHeight = mScrollView.getMeasuredHeight();
-        // trebufork: a session appearing (or disappearing) while an app-launch animation is in
-        // flight would change this row's height and shift the whole desktop — including the
-        // animating window. So while the launcher is NOT in a stable, focused home state
-        // (launch animation running, another app in the foreground, a state transition active)
-        // the row KEEPS ITS LAST STABLE HEIGHT — no growth, no collapse mid-animation. The new
-        // natural height is adopted only once the user is back at an idle home screen, where a
-        // size change cannot corrupt any animation.
-        int height = Math.round(naturalHeight * mHeightScale);
+        // trebufork: the row's natural height is whatever the active content is — the
+        // carousel (card) or the "no active players" strip. NO pinning, NO overflow: the
+        // row takes its real size and the LIST compensates the delta by scrolling (see
+        // onSizeChanged) — the standard expand-with-scroll model: relative distances
+        // between the elements above are preserved, elements below never move.
+        int naturalHeight;
+        if (mScrollView.getVisibility() == VISIBLE) {
+            // The scroll view already applies the user height scale in its own onMeasure —
+            // its measured height IS the row's natural height (no second multiplication).
+            naturalHeight = mScrollView.getMeasuredHeight();
+        } else if (mEmptyStub.getVisibility() == VISIBLE) {
+            naturalHeight = Math.round(mEmptyStub.getMeasuredHeight() * mHeightScale);
+        } else {
+            naturalHeight = 0;
+        }
+        int height = naturalHeight;
+        // trebufork: a height change while the desktop is NOT at a stable, focused NORMAL
+        // home would disturb whatever is animating — most importantly the APP-OPEN
+        // animation, which in Quickstep runs WITHOUT a StateManager transition (the state
+        // stays NORMAL), so isInTransition() alone never covered it (the row grew in one
+        // frame over the flying window — the regression the user re-reported). The
+        // criterion is the full "stable home" check; the new natural height is adopted
+        // later — invisibly while the launcher is hidden (background settle), or at idle
+        // home where the onSizeChanged scroll compensation absorbs it.
         boolean launcherStable = false;
         try {
             Launcher launcher = Launcher.getLauncher(getContext());
             launcherStable = (launcher.getActivityFlags()
-                    & BaseActivity.ACTIVITY_STATE_WINDOW_FOCUSED) != 0
+                    & com.android.launcher3.BaseActivity.ACTIVITY_STATE_WINDOW_FOCUSED) != 0
                     && !launcher.getStateManager().isInTransition()
                     && launcher.getStateManager().getState() == LauncherState.NORMAL;
         } catch (ClassCastException | IllegalStateException ignored) {
-            // No launcher context (e.g. preview): behave normally.
+            // No launcher context (preview): behave normally.
             launcherStable = true;
         }
-        if (launcherStable) {
-            if (mLastStableHeight >= 0 && height != mLastStableHeight
-                    && mHeightAnimator == null) {
-                if (mSnapPending) {
-                    // trebufork: a height change was frozen for an app launch and the
-                    // background settle never ran (a stopped window gets no traversals,
-                    // so the posted requestLayouts waited). The launcher is visible again
-                    // NOW: settle in ONE frame — the very first layout of the returning
-                    // home already carries the final height, so the user never sees a
-                    // leftover animation (a 220ms glide would read as a visible delay).
-                    mSnapPending = false;
-                    mLastStableHeight = height;
+        if (launcherStable || mLiveResize || mLastIdleHeight < 0) {
+            mLastIdleHeight = height;
+        } else {
+            // Pin: keep the last idle height during the animation/hidden period.
+            height = mLastIdleHeight;
+            if (!launcherVisible()) {
+                // Background settle: nobody sees the launcher — adopt the natural height
+                // now; onSizeChanged scroll-compensates while hidden, so returning home
+                // shows correct geometry with no visible jump.
+                mLastIdleHeight = height = naturalHeight;
+            }
+        }
+        // trebufork: a height change AT IDLE HOME is ANIMATED (220ms, fast_out_slow_in):
+        // each frame reports the interpolated height, and the per-frame onSizeChanged
+        // delta scroll-compensates the list — the clock and the elements above glide,
+        // the rows below stay. No one-frame jumps in either direction. Hidden launcher:
+        // snap silently (an animation nobody sees is a wasted one).
+        if (!mLiveResize && height != mLastAnimatedHeight) {
+            boolean alreadyAnimatingToTarget =
+                    mHeightAnimator != null && mAnimatedTarget == height;
+            if (!alreadyAnimatingToTarget) {
+                if (launcherVisible()) {
+                    startHeightAnimation(mLastAnimatedHeight, height);
                 } else {
-                    // Idle home: the row grew (player appeared) or collapsed (sessions
-                    // gone) — animate the change instead of snapping, so the desktop rows
-                    // below glide instead of jumping in a single frame.
-                    startHeightAnimation(mLastStableHeight, height);
-                    height = mLastStableHeight;
+                    mLastAnimatedHeight = height;
                 }
-            } else if (mHeightAnimator != null) {
-                // Report the animated intermediate height while the transition runs.
-                height = (int) mHeightAnimator.getAnimatedValue();
-            } else {
-                mLastStableHeight = height;
             }
-        } else if (mLastStableHeight >= 0) {
-            if (height != mLastStableHeight) {
-                android.util.Log.d("TrebuforkMedia", "row pinned: natural=" + height
-                        + " lastStable=" + mLastStableHeight + " cards=" + mCards.size());
-            }
-            height = mLastStableHeight;
-            // trebufork: while the launcher is NOT visible (another app is in the
-            // foreground) a frozen/pinned height serves no purpose — nobody sees the row.
-            // Snap to the natural height in ONE frame (and kill a still-running height
-            // animator, e.g. the debug 10x one): the pending height change is settled while
-            // home is hidden, so returning to the desktop never plays a leftover animation.
-            boolean launcherVisible = false;
-            try {
-                Launcher launcher = Launcher.getLauncher(getContext());
-                launcherVisible = (launcher.getActivityFlags()
-                        & BaseActivity.ACTIVITY_STATE_WINDOW_FOCUSED) != 0
-                        || launcher.isStarted();
-            } catch (ClassCastException | IllegalStateException ignored) {
-                // No launcher context: keep the pinned height (preview windows).
-                launcherVisible = true;
-            }
-            if (!launcherVisible && mHeightAnimator != null) {
-                mHeightAnimator.cancel();
-                mHeightAnimator = null;
-            }
-            if (!launcherVisible) {
-                int naturalScaled = Math.round(naturalHeight * mHeightScale);
-                mSnapPending = naturalScaled != mLastStableHeight;
-                mLastStableHeight = naturalScaled;
-            }
+        }
+        // The animator drives the reported height frame by frame (the intermediate
+        // values ARE this measure's result until it completes).
+        if (mHeightAnimator != null) {
+            height = (int) mHeightAnimator.getAnimatedValue();
         }
         if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
             height = MeasureSpec.getSize(heightMeasureSpec);
@@ -748,10 +871,213 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
     }
 
     /**
-     * trebufork: freezes a running height animation at its current value (no jump): an app
-     * launch is about to capture icon bounds and the flying window must not chase a moving
-     * desktop. The frozen height becomes the last stable one; the pending natural height is
-     * adopted by the regular idle-home re-measure after the user returns.
+     * trebufork: the expand-with-scroll compensation. The row's size CHANGES when a
+     * player appears (grows) or the last one despawns (collapses to the placeholder);
+     * the elements BELOW the row keep their absolute screen positions only if the list
+     * scrolls by exactly the delta — with a top-anchored row its top edge is the anchor
+     * the list scroll is measured against, so the delta between the old and new heights
+     * is exactly the scroll compensation the standard insert-with-scroll model needs.
+     * Relative distances above the row stay identical; the rows below never move.
+     */
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        int delta = h - oldh;
+        // oldh == 0: first measure (nothing to compensate). mLiveResize: the user is
+        // dragging the resize frame — the rows below follow the drag, standard behavior,
+        // no scroll compensation.
+        if (delta == 0 || oldh == 0 || mLiveResize) {
+            return;
+        }
+        android.util.Log.d("TrebuforkMedia", "row size " + oldh + " -> " + h
+                + " scroll-compensate " + delta);
+        // POST, never synchronous: onSizeChanged runs INSIDE the layout pass, and a
+        // scrollBy on a RecyclerView at that moment corrupts its draw state — the scroll
+        // offset moves but the children are not re-laid-out and not redrawn, leaving a
+        // blank desktop until the next touch re-triggers a draw (the "all icons
+        // disappear" report). A posted scrollBy runs after the layout completes: the
+        // RecyclerView applies it as a normal touch-less scroll and redraws correctly.
+        // With the per-frame height animation the deltas are a few px each, so the
+        // one-frame delay of each small step is invisible.
+        post(() -> compensateListScroll(delta));
+    }
+
+    // trebufork: extra scroll-range padding currently added to the list while the row
+    // changed size at a scroll boundary (see compensateListScroll): mCompensationPadding
+    // at the BOTTOM (the row grew with the list pinned at the end), mTopCompensationPadding
+    // at the TOP (the row collapsed with the list pinned at the top — a negative scrollBy
+    // clamps at zero, so the content is pushed DOWN by top padding instead: the clock
+    // slides down to where the player was, the icons below stay). Both spacers are
+    // consumed silently on the user's next swipe in the freeing direction.
+    private int mCompensationPadding;
+    private int mTopCompensationPadding;
+    // The list's own padding/clip state, captured before the first spacer is added so
+    // everything can be restored at once (an invisible state change resets both).
+    private int mListBasePaddingTop = -1;
+    private int mListBasePaddingBottom = -1;
+    private boolean mListBaseClipToPadding = true;
+
+    private final androidx.recyclerview.widget.RecyclerView.OnScrollListener
+            mCompensationSpacerHider =
+            new androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+                @Override
+                public void onScrolled(androidx.recyclerview.widget.RecyclerView rv,
+                        int dx, int dy) {
+                    if (mCompensationPadding <= 0) {
+                        rv.removeOnScrollListener(this);
+                        return;
+                    }
+                    // The spacer (extra bottom padding) is invisible once the viewport's
+                    // bottom edge no longer reaches it: the user swiped down far enough.
+                    // Shrink the padding back — the content below the viewport shrinks,
+                    // nothing on screen moves, the scroll range returns to normal.
+                    int viewportHeight = rv.getHeight()
+                            - rv.getPaddingTop() - rv.getPaddingBottom();
+                    int rangeWithoutSpacer = rv.computeVerticalScrollRange()
+                            - mCompensationPadding;
+                    int scrollY = rv.computeVerticalScrollOffset();
+                    if (scrollY + viewportHeight < rangeWithoutSpacer) {
+                        rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(),
+                                rv.getPaddingRight(), rv.getPaddingBottom()
+                                        - mCompensationPadding);
+                        mCompensationPadding = 0;
+                        rv.removeOnScrollListener(this);
+                        android.util.Log.d("TrebuforkMedia",
+                                "compensation spacer hidden");
+                    }
+                }
+            };
+
+    // trebufork: consumes the TOP spacer (mTopPaddingConsumer): any positive scroll
+    // offset means the top of the content (the spacer strip) is partially off-screen, so
+    // removing that much padding and rolling the scroll back by the same amount keeps
+    // every visible pixel identical — the spacer vanishes imperceptibly as the user
+    // swipes down.
+    private final androidx.recyclerview.widget.RecyclerView.OnScrollListener
+            mTopPaddingConsumer =
+            new androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+                @Override
+                public void onScrolled(androidx.recyclerview.widget.RecyclerView rv,
+                        int dx, int dy) {
+                    if (mTopCompensationPadding <= 0) {
+                        rv.removeOnScrollListener(this);
+                        return;
+                    }
+                    int scrollY = rv.computeVerticalScrollOffset();
+                    if (scrollY > 0) {
+                        int consume = Math.min(mTopCompensationPadding, scrollY);
+                        mTopCompensationPadding -= consume;
+                        rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop() - consume,
+                                rv.getPaddingRight(), rv.getPaddingBottom());
+                        rv.scrollBy(0, -consume);
+                        if (mTopCompensationPadding <= 0) {
+                            rv.setClipToPadding(mListBaseClipToPadding);
+                            rv.removeOnScrollListener(this);
+                            android.util.Log.d("TrebuforkMedia",
+                                    "top spacer consumed");
+                        }
+                    }
+                }
+            };
+
+    /**
+     * trebufork: scrolls the list so the elements BELOW the row keep their screen
+     * positions after the row's height changed by delta (content moves up when the row
+     * grows, down when it collapses). At a scroll BOUNDARY a plain scrollBy clamps and
+     * the elements on the moving side visibly shift, so the scroll range is TEMPORARILY
+     * extended with extra padding — bottom for a growth at the end of the list, top for
+     * a collapse at the beginning (the clock slides down to where the player was, the
+     * icons below never move). Each spacer is visible only while the user stays at the
+     * boundary; the scroll listeners above/below remove it silently the moment it
+     * leaves the viewport (nothing on screen moves — it is already invisible).
+     */
+    private void compensateListScroll(int delta) {
+        View list = getScrollableList();
+        if (!(list instanceof androidx.recyclerview.widget.RecyclerView rv)) {
+            return;
+        }
+        if (!launcherVisible()) {
+            // Nobody sees this height change (the launcher is hidden): adopt the natural
+            // layout without compensation and drop any spacers accumulated for the
+            // visible session — the user returns to a clean, boundary-free desktop.
+            resetListSpacers(rv);
+            return;
+        }
+        if (mListBasePaddingTop < 0) {
+            mListBasePaddingTop = rv.getPaddingTop();
+            mListBasePaddingBottom = rv.getPaddingBottom();
+            mListBaseClipToPadding = rv.getClipToPadding();
+        }
+        // Pinned at the very bottom (only possible for a GROW — a collapse always has
+        // scroll room above): a plain scrollBy clamps at the old range and the icons
+        // below visibly shift. Expand the scroll range FIRST (extra bottom padding),
+        // let the new range take effect in a layout pass, and only THEN scroll — a
+        // scrollBy issued in the same frame as setPadding clamps against the OLD range.
+        if (delta > 0 && !rv.canScrollVertically(1)) {
+            mCompensationPadding += delta;
+            rv.setClipToPadding(false);
+            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(),
+                    rv.getPaddingRight(), rv.getPaddingBottom() + delta);
+            rv.removeOnScrollListener(mCompensationSpacerHider);
+            rv.addOnScrollListener(mCompensationSpacerHider);
+            android.util.Log.d("TrebuforkMedia", "scroll range expanded by " + delta);
+            rv.post(() -> rv.scrollBy(0, delta));
+            return;
+        }
+        // Pinned at the top (only possible for a COLLAPSE): a negative scrollBy clamps
+        // at zero and the icons below move up. Push the content DOWN with extra top
+        // padding instead: the clock slides down toward where the player was, the icons
+        // below stay exactly where they are. No scroll is needed — the padding lands in
+        // the same layout pass as the row's new height. The spacer is consumed
+        // imperceptibly as the user swipes down (mTopPaddingConsumer).
+        if (delta < 0 && !rv.canScrollVertically(-1)) {
+            mTopCompensationPadding += -delta;
+            rv.setClipToPadding(false);
+            rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop() - delta,
+                    rv.getPaddingRight(), rv.getPaddingBottom());
+            rv.removeOnScrollListener(mTopPaddingConsumer);
+            rv.addOnScrollListener(mTopPaddingConsumer);
+            android.util.Log.d("TrebuforkMedia", "top spacer +" + (-delta));
+            return;
+        }
+        rv.scrollBy(0, delta);
+    }
+
+    /** trebufork: drops both spacers and restores the list's original padding/clip. */
+    private void resetListSpacers(androidx.recyclerview.widget.RecyclerView rv) {
+        if (mCompensationPadding == 0 && mTopCompensationPadding == 0) {
+            return;
+        }
+        android.util.Log.d("TrebuforkMedia", "spacers reset (hidden state change)");
+        if (mListBasePaddingTop >= 0) {
+            rv.setPadding(rv.getPaddingLeft(), mListBasePaddingTop,
+                    rv.getPaddingRight(), mListBasePaddingBottom);
+            rv.setClipToPadding(mListBaseClipToPadding);
+        }
+        mCompensationPadding = 0;
+        mTopCompensationPadding = 0;
+        rv.removeOnScrollListener(mCompensationSpacerHider);
+        rv.removeOnScrollListener(mTopPaddingConsumer);
+        mListBasePaddingTop = -1;
+        mListBasePaddingBottom = -1;
+    }
+
+    /** The ScrollableAppsView list this row sits in, or null (preview). */
+    @Nullable
+    private View getScrollableList() {
+        android.view.ViewParent p = getParent();
+        while (p != null && !(p instanceof androidx.recyclerview.widget.RecyclerView)) {
+            p = p.getParent();
+        }
+        return p instanceof androidx.recyclerview.widget.RecyclerView ? (View) p : null;
+    }
+
+    /**
+     * trebufork: kept for the app-launch call sites (QuickstepLauncher freezes the row
+     * before capturing icon bounds). Freezes a RUNNING height animation at its current
+     * value (the frozen height becomes the last reported one): the flying window must
+     * not chase a moving desktop. The pending natural height is adopted by the regular
+     * idle-home re-measure after the user returns.
      */
     public void freezeHeightAnimation() {
         if (mHeightAnimator == null) {
@@ -760,22 +1086,21 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         int frozen = (int) mHeightAnimator.getAnimatedValue();
         mHeightAnimator.cancel();
         mHeightAnimator = null;
-        mLastStableHeight = frozen;
-        // The pending natural height must be settled in one frame (see onMeasure) — in the
-        // background if traversals still run, otherwise on the first frame of the return.
-        mSnapPending = true;
+        mLastAnimatedHeight = frozen;
         requestLayout();
-        android.util.Log.d("TrebuforkMedia",
-                "height animation frozen at " + frozen + " for app launch");
     }
 
     /**
-     * trebufork: animates the row between its previous stable height and the new natural
-     * height (expand when a player appears, collapse when the last session ends). The
-     * animator drives onMeasure through mHeightAnimator until it completes; the pinning
-     * machinery is untouched, since the animation only ever runs at idle home.
+     * trebufork: animates the row between its current reported height and the new one.
+     * The animator drives onMeasure through mHeightAnimator until it completes; every
+     * intermediate height change is absorbed by the onSizeChanged scroll compensation.
      */
     private void startHeightAnimation(int from, int to) {
+        if (from < 0 || from == to) {
+            mLastAnimatedHeight = to;
+            mAnimatedTarget = -1;
+            return;
+        }
         if (mHeightAnimator != null) {
             mHeightAnimator.cancel();
             mHeightAnimator = null;
@@ -784,14 +1109,7 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         anim.setDuration(220);
         anim.setInterpolator(AnimationUtils.loadInterpolator(getContext(),
                 android.R.interpolator.fast_out_slow_in));
-        anim.addUpdateListener(a -> {
-            requestLayout();
-            // The parent RecyclerView positions rows from its own layout pass; keep the
-            // desktop consistent during the height change.
-            if (getParent() instanceof View parent) {
-                parent.requestLayout();
-            }
-        });
+        anim.addUpdateListener(a -> requestLayout());
         anim.addListener(new AnimatorListenerAdapter() {
             private boolean mCancelled;
 
@@ -803,31 +1121,26 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
             @Override
             public void onAnimationEnd(Animator animation) {
                 mHeightAnimator = null;
+                mAnimatedTarget = -1;
                 if (!mCancelled) {
-                    mLastStableHeight = to;
+                    mLastAnimatedHeight = to;
                 }
                 requestLayout();
             }
         });
         mHeightAnimator = anim;
+        mAnimatedTarget = to;
+        mLastAnimatedHeight = from;
         anim.start();
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
-        // trebufork: while the launcher was unfocused (app launch/foreground) the row kept its
-        // last stable measured height, so sessions appearing/disappearing in that window did
-        // NOT change the row size and could not shift the launch animation. But a pinned height
-        // is only a snapshot: once home becomes interactive again the row must re-measure to
-        // adopt the new natural height — otherwise a player registered during the launch never
-        // shows up (row still pinned at 0) and closed players leave a permanent blank slot
-        // (row still pinned at full height).
-        // POST the re-measure: the view tree receives window-focus change BEFORE
-        // BaseActivity.onWindowFocusChanged updates ACTIVITY_STATE_WINDOW_FOCUSED, so a
-        // synchronous measure here would still read the stale flag and re-pin forever.
-        android.util.Log.d("TrebuforkMedia", "row focus changed=" + hasWindowFocus
-                + " lastStable=" + mLastStableHeight);
+        // trebufork: the rebuilds are handled by the source listeners (with the
+        // transition-only deferral); focus changes only need a re-layout for the
+        // placeholder show/hide (see updatePlaceholderVisibility).
+        android.util.Log.d("TrebuforkMedia", "row focus changed=" + hasWindowFocus);
         if (!hasWindowFocus) {
             // trebufork: while the launcher is REALLY in the background (an app is in the
             // foreground — state_window_focused was actually owned by another task) the
@@ -846,39 +1159,19 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
             if (mSource != null && leftHome) {
                 mSource.clearPin();
             }
-            // trebufork: a frozen/pinned height must settle to the natural one while the
-            // launcher is hidden (one-frame snap in onMeasure) — but with the height
-            // animator cancelled nobody schedules a layout pass, so the snap would wait
-            // until the next requestLayout (often the home return — a visible jump when
-            // the user exits the just-opened app). Actively schedule passes: a few posted
-            // requestLayout() calls drain the pending snap as soon as the focus change
-            // (and the BaseActivity flags it updates) settle, while the launcher is still
-            // invisible.
             if (leftHome) {
-                post(() -> {
-                    requestLayout();
-                    if (getParent() instanceof View parent) {
-                        parent.requestLayout();
-                    }
-                });
-                postDelayed(() -> {
-                    requestLayout();
-                    if (getParent() instanceof View parent) {
-                        parent.requestLayout();
-                    }
-                }, 120);
-                postDelayed(this::requestLayout, 350);
+                // trebufork: the "no active players" placeholder lives only on the
+                // desktop — hide it the moment the user leaves home (the next home-return
+                // rebuild re-shows it when the list is still empty).
+                updatePlaceholderVisibility();
+                // Any pending scroll-range spacers belong to the visible desktop session:
+                // while the launcher is hidden the user cannot swipe them away, so they
+                // are dropped now (see compensateListScroll).
+                if (getScrollableList()
+                        instanceof androidx.recyclerview.widget.RecyclerView rv) {
+                    resetListSpacers(rv);
+                }
             }
-        } else {
-            // trebufork: focus returned, but that is NOT "the user came home": the shade's
-            // peek/expand steals and restores window focus in a quick burst (log evidence:
-            // ±state_window_focused flips every few hundred ms while the shade animates),
-            // and reordering here made the players reshuffle/vanish while the shade was
-            // open. The home-return reorder is armed exclusively by the NORMAL-state
-            // transition (registerStableHeightTrigger) — this focus path only re-measures
-            // the pinned height and rebuilds WITHOUT any reorder.
-            post(this::requestLayout);
-            post(() -> rebuildCarouselWhenIdle(false));
         }
     }
 
@@ -897,9 +1190,9 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
                         // trebufork: the transition INTO home is the "user is coming
                         // back" moment — arm the home-return reorder at the START of the
                         // home animation so the pages are already in their final order
-                        // when the workspace becomes visible (a pure reorder applies
-                        // immediately — in the background; a pending card-set change
-                        // still waits for the transition to end).
+                        // when the workspace becomes visible. A pure reorder keeps the
+                        // height and applies in the background; a pending card-set change
+                        // waits for the transition to end (the deferral above).
                         if (toState == LauncherState.NORMAL) {
                             post(() -> rebuildCarouselWhenIdle(true));
                         }
@@ -907,15 +1200,11 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
 
                     @Override
                     public void onStateTransitionComplete(LauncherState finalState) {
-                        // Covers paths where window focus never changed (e.g. a player killed
-                        // from the launcher's own recents): when the launcher settles back into
-                        // NORMAL, the row must re-measure to grow (player registered mid-launch)
-                        // or collapse (all sessions gone) — at idle home this cannot disturb
-                        // any animation.
                         if (finalState == LauncherState.NORMAL) {
-                            // A completed transition back to home is the second "exited to
-                            // the desktop" moment: rebuild WITH the home-return reorder
-                            // (active player first).
+                            // A completed transition into home: the height is free to
+                            // change again (mLastIdleHeight re-arms in onMeasure) and a
+                            // deferred card-set change (a player killed from the
+                            // launcher's own recents) drains right away.
                             post(ScrollableMediaRowView.this::requestLayout);
                             post(() -> rebuildCarouselWhenIdle(true));
                         }
@@ -930,8 +1219,17 @@ public class ScrollableMediaRowView extends FrameLayout implements ScrollableRes
         int contentWidth = Math.round(rowWidth * mWidthScale);
         int freeSpace = Math.max(0, rowWidth - contentWidth);
         int offsetX = Math.round(freeSpace * mPositionX);
+        if (mEmptyStub.getVisibility() == VISIBLE) {
+            // trebufork: the "no active players" strip fills the (now compact) row.
+            int stubWidth = Math.min(contentWidth, mEmptyStub.getMeasuredWidth());
+            mEmptyStub.layout(offsetX, 0, offsetX + stubWidth, rowHeight);
+        }
         if (mScrollView.getVisibility() != GONE) {
             int childWidth = Math.min(contentWidth, mScrollView.getMeasuredWidth());
+            // trebufork: TOP-ANCHOR the carousel inside its real row bounds. The row is
+            // exactly as tall as the (scaled) carousel now — no overflow, no clipping
+            // games: everything above and below keeps its place, and the row's size
+            // change is absorbed by the list scroll compensation (onSizeChanged).
             int childHeight = Math.min(rowHeight, mScrollView.getMeasuredHeight());
             mScrollView.layout(offsetX, 0, offsetX + childWidth, childHeight);
         }

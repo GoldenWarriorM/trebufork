@@ -379,6 +379,7 @@ public class ScrollableWidgetResizeFrame extends AbstractFloatingView {
      */
     private void activateGesture(MotionEvent ev) {
         mDragActive = true;
+        mRow.setLiveResize(true);
         int x = Math.round(ev.getX() - getLeft());
         int y = Math.round(ev.getY() - getTop());
         int touchTarget = 2 * getResources().getDimensionPixelSize(
@@ -481,6 +482,9 @@ public class ScrollableWidgetResizeFrame extends AbstractFloatingView {
      * until the user taps empty space (see {@link #dismissTap()}).
      */
     private void finishDragKeepOpen() {
+        if (mDragActive) {
+            mRow.setLiveResize(false);
+        }
         mDragActive = false;
         mLeftActive = false;
         mRightActive = false;

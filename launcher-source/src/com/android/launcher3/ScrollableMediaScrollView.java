@@ -72,6 +72,13 @@ public class ScrollableMediaScrollView extends HorizontalScrollView {
                 outline.setRoundRect(0, 0, getWidth(), getHeight(), mCornerRadius);
             }
         });
+        // trebufork: the outline clip is PERMANENT here, not mid-swipe-only. In SystemUI
+        // the static clip came from the parent hierarchy; in the launcher row the parent
+        // must NOT clip (the card is bottom-anchored and may overflow upward, see
+        // ScrollableMediaRowView.onLayout), so this viewport is the only clipper: without
+        // it the neighbor cards waiting off-screen render straight over the desktop while
+        // the carousel sits still on a page.
+        setClipToOutline(true);
     }
 
     @Override
@@ -159,8 +166,12 @@ public class ScrollableMediaScrollView extends HorizontalScrollView {
         }
     }
 
-    /** MediaCarouselScrollHandler.updateClipToOutline: clip only mid-swipe. */
+    /**
+     * MediaCarouselScrollHandler.updateClipToOutline: clip only mid-swipe.
+     * trebufork: the flag is deliberately IGNORED — the clip is permanent (see the
+     * constructor): the viewport must hide the off-screen player cards at rest too.
+     */
     public void updateClipToOutline(boolean clip) {
-        setClipToOutline(clip);
+        setClipToOutline(true);
     }
 }
