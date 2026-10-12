@@ -175,6 +175,11 @@ public class FloatingIconView extends FrameLayout implements
     // Visible bounds of the scrollable list, in drag-layer coordinates. The list view itself does
     // not translate while its contents scroll, so this is computed once and reused.
     private @Nullable RectF mListViewport;
+    // trebufork: ItemInfo captured from the tracked icon when the close animation starts. The
+    // scrollable home list is a RecyclerView: rows are recycled and re-bound to different apps,
+    // which re-tags the tracked BubbleTextView mid-flight. Without this snapshot updatePosition()
+    // would chase the re-bound row and fly the closing window to a foreign icon's position.
+    private @Nullable ItemInfo mTrackedItemInfo;
     private final RecyclerView.OnScrollListener mScrollListener =
             new RecyclerView.OnScrollListener() {
                 @Override
@@ -282,6 +287,26 @@ public class FloatingIconView extends FrameLayout implements
         // TaskView directly while transforming it in the place of this FIV. However, if we fade
         // the TaskView at all, we need to display this FIV regardless.
         setAlpha(isLaidOut() || taskViewDrawAlpha < 255 ? alpha : 0f);
+        // trebufork: closing path, window fully faded out (scrollable-home close: alpha hits 0
+        // at progress 0.85 while the spring keeps flying to ~1.4). Once the window is invisible,
+        // stop driving the ClipIconView entirely AND hide the container: any intermediate layout
+        // pass (IME-insets change, workspace reveal) re-positions this view while the last
+        // animator tick's translation still references the old layout origin - the frame before
+        // the next spring tick then draws the full app snapshot at the STALE (start-card)
+        // geometry over the settled home: the one-frame ghost. With the container GONE nothing
+        // can be drawn no matter what layout does; the icon reveal is done anyway (alpha 0),
+        // and finish()/onAnimationEnd will restore visibility when cleaning up.
+        if (!isOpening && alpha <= 0f && isLaidOut()) {
+            if (getVisibility() != GONE) {
+                Log.d(TREBUFORK_TAG, "update: window faded out mid-flight (p=" + progress
+                        + "), hiding container to prevent stale-layout ghost");
+                setVisibility(GONE);
+            }
+            return;
+        }
+        if (!isOpening && getVisibility() == GONE) {
+            setVisibility(VISIBLE);
+        }
         mClipIconView.update(rect, progress, shapeProgressStart, cornerRadius, isOpening, this,
                 mLauncher.getDeviceProfile(), taskViewDrawAlpha);
 
@@ -693,6 +718,13 @@ public class FloatingIconView extends FrameLayout implements
         if (mOriginalIcon == null || mPositionOut == null) {
             return;
         }
+        // trebufork: the tracked row was re-bound to another app (RecyclerView recycling). The
+        // original target icon no longer exists at this view - collapse to a point instead of
+        // flying into the foreign row's position.
+        if (mTrackedItemInfo != null && mOriginalIcon.getTag() != mTrackedItemInfo) {
+            shrinkToZeroIfTargetLost(null);
+            return;
+        }
         if (mOriginalIcon.isAttachedToWindow()) {
             getLocationBoundsForView(mLauncher, mOriginalIcon, mIsOpening, sTmpRectF);
             sTmpRectF.offset(0, mIconOffsetY);
@@ -893,6 +925,9 @@ public class FloatingIconView extends FrameLayout implements
         if (view.mScrollableAppsView != null) {
             view.mScrollableAppsView.addOnScrollListener(view.mScrollListener);
         }
+        // trebufork: snapshot the target app's ItemInfo so later updates can detect the row
+        // being re-bound to a different app by the RecyclerView (see updatePosition()).
+        view.mTrackedItemInfo = originalView.getTag() instanceof ItemInfo info ? info : null;
 
         // Get the drawable on the background thread
         boolean shouldLoadIcon = originalView.getTag() instanceof ItemInfo && hideOriginal;
@@ -940,6 +975,13 @@ public class FloatingIconView extends FrameLayout implements
         // launch transition is abandoned.
         view.armCleanupWatchdog();
 
+        // trebufork: marks the close-spring window (a floating view flying the app window to
+        // its icon). RecentsView consults sCloseSpringInFlight to diagnose a one-frame ghost
+        // of the recents card flashing over the still-flying window during a cancelled
+        // quick-switch: any visibility change on the card paths while this flag is set is
+        // logged with a stack trace.
+        sCloseSpringInFlight = !isOpening;
+
         view.mEndRunnable = () -> {
             view.mEndRunnable = null;
 
@@ -975,7 +1017,11 @@ public class FloatingIconView extends FrameLayout implements
         }
     }
 
+    /** trebufork: true while a close-spring floating view is on screen (see animateAsync). */
+    public static boolean sCloseSpringInFlight;
+
     private void finish(DragLayer dragLayer) {
+        sCloseSpringInFlight = false;
         ViewParent parent = getParent();
         Log.d(TREBUFORK_TAG, "FloatingIconView.finish: removing floating view id=" + mInstanceId
                 + " parent=" + (parent == null ? "null" : parent.getClass().getSimpleName())
@@ -1020,6 +1066,7 @@ public class FloatingIconView extends FrameLayout implements
         mOnTargetChangeRunnable = null;
         mShrinkToZero = false;
         mListViewport = null;
+        mTrackedItemInfo = null;
         mBadge = null;
         mHasLastRect = false;
         sRecycledFetchIconId = sFetchIconId;

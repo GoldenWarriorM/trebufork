@@ -151,6 +151,7 @@ import com.android.launcher3.AbstractFloatingView;
 import com.android.launcher3.BuildConfig;
 import com.android.launcher3.DeviceProfile;
 import com.android.launcher3.Insettable;
+import com.android.launcher3.LauncherPrefs;
 import com.android.launcher3.MotionEventsUtils;
 import com.android.launcher3.PagedView;
 import com.android.launcher3.R;
@@ -2830,14 +2831,36 @@ public abstract class RecentsView<
     public void reset() {
         Log.d(TAG, "reset - mEnableDrawingLiveTile: " + mEnableDrawingLiveTile
                 + ", mRecentsAnimationController: " + mRecentsAnimationController);
+        // trebufork: this reset runs from the state-cancel path (Launcher.onStop →
+        // moveToRestState, or the gesture end) right after a cancelled quick-switch whose
+        // close spring just finished flying the window to its icon. The running card's
+        // TaskThumbnailView is still in LiveTile state — the reset's un-hides below would
+        // draw the LIVE app surface in the card's geometry for one frame on the settled
+        // desktop (the user's ghost card). Restore the card quietly instead: no icon, no
+        // un-hide, no screenshot flip until the next gesture re-binds everything.
+        // trebufork: close-spring cancel path - keep the cards hidden (no icon restore, no
+        // running-task unhide) while the flying window settles, but still run the shared reset
+        // tail below. The tail posts onReset(), which runs mRecentsViewModel.onReset() -
+        // clearing runningTaskIds and the visible-task flows. Skipping the tail (the previous
+        // early return) left the running task's thumbnail stuck in the LiveTile ui state:
+        // LiveTileView is a CLEAR-painted hole that only renders content while the recents
+        // animation redraws the live surface, so the card rendered permanently blank after the
+        // gesture ended (the empty AnkiDroid card after a multi-swipe).
+        boolean closeSpringCancel = mCloseSpringCancelPending;
+        mCloseSpringCancelPending = false;
         setCurrentTask(-1);
         mCurrentPageScrollDiff = 0;
         mIgnoreResetTaskId = -1;
         mAppliedTaskListChangeId = -1;
         setFocusedTaskViewId(INVALID_TASK_ID);
         mAnyTaskHasBeenDismissed = false;
-        setTaskIconVisible(true);
+        if (!closeSpringCancel) {
+            setTaskIconVisible(true);
+        }
         setActiveGestureGroupedTaskInfo(null);
+        if (closeSpringCancel) {
+            Log.d(TAG, "reset - close-spring cancel, keep cards hidden");
+        }
         if (mAddDesktopButton != null) {
             mAddDesktopButton.setGestureAlpha(1f);
         }
@@ -3101,9 +3124,22 @@ public abstract class RecentsView<
         setEnableFreeScroll(true);
         setEnableDrawingLiveTile(mCurrentGestureEndTarget == GestureState.GestureEndTarget.RECENTS);
         Log.d(TAG, "onGestureAnimationEnd - mEnableDrawingLiveTile: " + mEnableDrawingLiveTile);
-        setRunningTaskHidden(false);
-        startIconFadeInOnGestureComplete();
-        setTaskIconVisible(true);
+        // trebufork: in scrollable home the handler is invalidated while the close-to-icon
+        // spring is still flying the window to its icon (see AbsSwipeUpHandler's scrollable
+        // HOME exception in invalidateHandler) — so for a HOME end target this callback fires
+        // MID-FLIGHT. Unhiding the running TaskView here flashes a one-frame ghost of the
+        // recents card over the still-flying window: keep the card and the icons hidden —
+        // the flying window and the workspace reveal own the visuals, and the next gesture
+        // start / state change restores them where needed.
+        boolean windowStillFlyingToIcon = LauncherPrefs.SCROLLABLE_HOME.get(getContext())
+                && mCurrentGestureEndTarget == GestureState.GestureEndTarget.HOME;
+        if (!windowStillFlyingToIcon) {
+            setRunningTaskHidden(false);
+            startIconFadeInOnGestureComplete();
+            setTaskIconVisible(true);
+        } else {
+            Log.d(TAG, "onGestureAnimationEnd - close spring in flight, keep TaskView hidden");
+        }
         mUtils.startAddDesktopButtonFadeInOnGestureComplete();
         animateActionsViewIn();
 
@@ -3126,12 +3162,26 @@ public abstract class RecentsView<
                             runningTaskView.getGridTranslationY();
                 });
             }
+        } else if (windowStillFlyingToIcon) {
+            // trebufork: setCurrentTask(-1) runs the cleanup on the OLD running TaskView
+            // (setRunningTaskHidden(false) + setTaskIconVisible(true)) — it would flash the
+            // recents card over the still-flying window through the back door, past the
+            // guard above. The stale running-task id is harmless: the next gesture's
+            // onGestureAnimationStart → showCurrentTask replaces it before anything reads it.
+            Log.d(TAG, "onGestureAnimationEnd - close spring in flight, skip setCurrentTask(-1)");
         } else {
             setCurrentTask(-1);
         }
 
         mCurrentGestureEndTarget = null;
+        // trebufork: remember the close-spring cancel for reset() — the spring finishes
+        // (removing the FloatingIconView and clearing the global in-flight flag) slightly
+        // BEFORE the state reset runs, so reset() cannot consult the flag anymore.
+        mCloseSpringCancelPending = windowStillFlyingToIcon;
     }
+
+    /** trebufork: a cancelled quick-switch whose close spring was still flying at gesture end. */
+    private boolean mCloseSpringCancelPending;
 
     /**
      * Returns true to avoid adding a stub task even when [getRunningTaskViewFromGroupedTaskInfo]
@@ -3230,6 +3280,18 @@ public abstract class RecentsView<
             return;
         }
 
+        if (mRunningTaskViewId != -1
+                && com.android.launcher3.views.FloatingIconView.sCloseSpringInFlight) {
+            // trebufork: during a close spring (a cancelled quick-switch whose window is
+            // still flying to its icon) the state-reset cleanup here — reached through
+            // Launcher.onStop → moveToRestState → RecentsView.reset, the gesture-end path
+            // being already guarded — un-hides the old running card for one frame over the
+            // flying window (the ghost card the user sees mid-close). Skip the visual
+            // restore while the spring flies; the next gesture's showCurrentTask (which
+            // explicitly manages visibility) re-applies the correct state anyway.
+            setRunningTaskViewId(runningTaskViewId);
+            return;
+        }
         if (mRunningTaskViewId != -1) {
             // Reset the state on the old running task view
             setTaskIconVisible(true);
@@ -3263,6 +3325,14 @@ public abstract class RecentsView<
      * Hides the tile associated with {@link #mRunningTaskViewId}
      */
     public void setRunningTaskHidden(boolean isHidden) {
+        // trebufork: ghost diagnostic — during a close spring (cancelled quick-switch) any
+        // unhide of the running card outside setCurrentTask would still be the ghost path;
+        // keep it visible in logs (setCurrentTask's cleanup is now guarded upstream).
+        if (!isHidden && mRunningTaskTileHidden
+                && com.android.launcher3.views.FloatingIconView.sCloseSpringInFlight) {
+            Log.d("TrebuforkGhost", "setRunningTaskHidden(false) DURING close spring",
+                    new Exception("ghost unhide path"));
+        }
         mRunningTaskTileHidden = isHidden;
         // mRunningTaskAttachAlpha can be changed by RUNNING_TASK_ATTACH_ALPHA animation without
         // changing mRunningTaskTileHidden.
@@ -4748,6 +4818,14 @@ public abstract class RecentsView<
     public void setContentAlpha(float alpha) {
         if (alpha == mContentAlpha) {
             return;
+        }
+        // trebufork: ghost diagnostic — raising the recents content alpha during a close
+        // spring would make the whole task grid (including the running card) visible for a
+        // frame over the flying window.
+        if (mContentAlpha <= 0 && alpha > 0
+                && com.android.launcher3.views.FloatingIconView.sCloseSpringInFlight) {
+            Log.d("TrebuforkGhost", "setContentAlpha(" + alpha + ") DURING close spring",
+                    new Exception("ghost content path"));
         }
 
         traceBegin(Trace.TRACE_TAG_APP, "RecentsView.setContentAlpha");

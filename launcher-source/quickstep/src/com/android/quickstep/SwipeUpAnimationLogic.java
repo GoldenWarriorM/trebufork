@@ -576,6 +576,12 @@ public abstract class SwipeUpAnimationLogic implements
         int mTraceFrames = 0;
         boolean mTraced = false;
 
+        // trebufork: frame-by-frame log for EVERY close spring (not just handoff ones): lets a
+        // screen recording be correlated frame-by-frame with the spring's rect/alpha to identify
+        // who draws a one-frame ghost window mid-flight (the spring's own tick vs a stale
+        // surface transaction from another path).
+        int mAllFrameLog = 0;
+
         // Store the mTargetTaskView view properties onAnimationStart so that we can reset them
         // when cleaning up.
         float mTaskViewAlpha;
@@ -629,9 +635,9 @@ public abstract class SwipeUpAnimationLogic implements
                         + "] crop=" + QuickstepTransitionManager.LaunchHandoff.mCrop
                         + " frozenVisual=" + QuickstepTransitionManager.LaunchHandoff.mVisualRect
                         + " startProgress=" + QuickstepTransitionManager.LaunchHandoff.mAlpha);
-                if (mTraceFrames >= 8) {
-                    mTraced = true;
-                }
+            if (mTraceFrames >= 8) {
+                mTraced = true;
+            }
             }
             float cornerRadius = Utilities.mapRange(progress, mStartRadius, mEndRadius);
             float alpha = mAnimationFactory.getWindowAlpha(progress);
@@ -640,6 +646,17 @@ public abstract class SwipeUpAnimationLogic implements
                 // first 10% so the window does not pop in opacity at the spring start.
                 float blend = Math.min(1f, progress / 0.1f);
                 alpha = mHandoffStartAlpha + (alpha - mHandoffStartAlpha) * blend;
+            }
+            if (mAllFrameLog < 90) {
+                mAllFrameLog++;
+                android.util.Log.d("TrebuforkGhost",
+                        "springTick #" + mAllFrameLog
+                                + " t=" + android.os.SystemClock.uptimeMillis()
+                                + " p=" + java.lang.String.format(java.util.Locale.US, "%.3f", progress)
+                                + " rect=[" + java.lang.String.format(java.util.Locale.US, "%.0f,%.0f,%.0f,%.0f",
+                                        currentRect.left, currentRect.top, currentRect.right, currentRect.bottom)
+                                + "] alpha=" + java.lang.String.format(java.util.Locale.US, "%.2f", alpha)
+                                + " handoffAlpha=" + mHandoffStartAlpha);
             }
 
             mHomeAnim.setPlayFraction(progress);

@@ -175,6 +175,7 @@ public class TransformParams {
 
             if (app.mode == targets.targetMode) {
                 builder.setAlpha(getTargetAlpha());
+                traceTargetAlpha(app, proxy);
             }
             targetProxy.onBuildTargetParams(builder, app, this);
             // Override the corner radius for {@code app} with the leash used by Shell, so that it
@@ -194,6 +195,46 @@ public class TransformParams {
             transaction.forSurface(wallpaper.leash).setLayer(Integer.MIN_VALUE);
         }
         return transaction;
+    }
+
+    // trebufork: per-frame trace of the alpha the launcher actually hands to the running task's
+    // leash. The recorded "hole" is a single frame in which the flying app window is composited
+    // at ~0.4 opacity over the launcher background, while its rect still matches the close
+    // spring's rect for that frame - i.e. either we compute a wrong alpha for one frame, or a
+    // correct transaction reaches SurfaceFlinger one frame late. Both cases are only
+    // distinguishable if the computed alpha and the frame it is applied in are logged together.
+    private static final String TRACE_TAG = "TrebuforkAlpha";
+    private static long sTraceLastMs;
+    private static int sTraceBurstLines;
+
+    private void traceTargetAlpha(RemoteAnimationTarget app, BuilderProxy proxy) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sTraceLastMs > 50) {
+            // A new animation burst: reset the per-burst line budget.
+            sTraceBurstLines = 0;
+        }
+        sTraceLastMs = now;
+        if (sTraceBurstLines >= 150) {
+            return;
+        }
+        sTraceBurstLines++;
+        // NOTE: getFrameTimeNanos() throws when we are not inside a frame callback, and this
+        // method is also reached from ValueAnimator.setCurrentPlayTime paths, so use the
+        // last-frame accessor (a plain getter) and fall back to uptime if even that fails.
+        long frame;
+        try {
+            frame = android.view.Choreographer.getInstance().getLastFrameTimeNanos() / 1000;
+        } catch (Throwable t) {
+            frame = now;
+        }
+        android.util.Log.d(TRACE_TAG, "alpha u=" + now
+                + " vsync=" + frame
+                + " task=" + app.taskId
+                + " alpha=" + String.format(java.util.Locale.US, "%.3f", getTargetAlpha())
+                + " progress=" + String.format(java.util.Locale.US, "%.3f", mProgress)
+                + " radius=" + String.format(java.util.Locale.US, "%.1f", mCornerRadius)
+                + " syncApplier=" + (mSyncTransactionApplier != null)
+                + " proxy=" + (proxy == BuilderProxy.ALWAYS_VISIBLE ? "alwaysVisible" : "custom"));
     }
 
     private void overrideFreeformChangeLeashCornerRadiusToZero(

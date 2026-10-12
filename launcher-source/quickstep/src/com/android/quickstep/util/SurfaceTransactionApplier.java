@@ -44,6 +44,10 @@ public class SurfaceTransactionApplier extends ReleaseCheck {
 
     private int mLastSequenceNumber = 0;
 
+    // trebufork: uptime when the currently queued transaction was handed to the RT frame
+    // callback, so the apply trace can report how long it waited.
+    private long mQueuedAtMs;
+
     /**
      * @param targetView The view in the surface that acts as synchronization anchor.
      */
@@ -101,11 +105,21 @@ public class SurfaceTransactionApplier extends ReleaseCheck {
             return;
         }
         Transaction t = params.getTransaction();
+        mQueuedAtMs = android.os.SystemClock.uptimeMillis();
 
         mLastSequenceNumber++;
         final int toApplySeqNo = mLastSequenceNumber;
         setCanRelease(false);
         mTargetViewRootImpl.registerRtFrameCallback(frame -> {
+            // trebufork: log when a queued leash transaction actually reaches the frame, so a
+            // transaction that lands one frame late (the recorded one-frame semi-transparent
+            // window) can be told apart from a transaction carrying a wrong alpha.
+            android.util.Log.d("TrebuforkAlpha", "apply seq=" + toApplySeqNo
+                    + " queuedAt=" + mQueuedAtMs
+                    + " fired=" + android.os.SystemClock.uptimeMillis()
+                    + " latencyMs=" + (android.os.SystemClock.uptimeMillis() - mQueuedAtMs)
+                    + " merged=" + (mBarrierSurfaceControl != null
+                            && mBarrierSurfaceControl.isValid()));
             if (mBarrierSurfaceControl == null || !mBarrierSurfaceControl.isValid()) {
                 // Won't sync with anything, but we still need to apply the transaction
                 t.apply();

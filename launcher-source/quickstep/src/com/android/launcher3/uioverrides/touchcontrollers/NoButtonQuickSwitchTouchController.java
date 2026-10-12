@@ -176,6 +176,14 @@ public class NoButtonQuickSwitchTouchController implements TouchController,
         if (!mLauncher.isInState(LauncherState.NORMAL)) {
             return false;
         }
+        // trebufork: while a close-to-icon spring is still flying the app window (a cancelled
+        // quick-switch), a follow-up touch must not start a NEW quick-switch drag: this
+        // controller's setupOverviewAnimators sets RecentsView content alpha to 1 immediately,
+        // flashing the whole recents grid (the ghost card) over the flying window for a frame.
+        // The spring lasts a few hundred ms; gestures after it settle behave as normal.
+        if (com.android.launcher3.views.FloatingIconView.sCloseSpringInFlight) {
+            return false;
+        }
         if ((ev.getEdgeFlags() & Utilities.EDGE_NAV_BAR) == 0) {
             return false;
         }
