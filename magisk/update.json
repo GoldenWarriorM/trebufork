@@ -1,6 +1,6 @@
 {
-  "version": "v0.5.2",
-  "versionCode": 502,
-  "zipUrl": "https://github.com/GoldenWarriorM/trebufork/releases/download/v0.5.2/Trebufork-magisk-v0.5.2.zip",
+  "version": "v0.6.0",
+  "versionCode": 600,
+  "zipUrl": "https://github.com/GoldenWarriorM/trebufork/releases/download/v0.6.0/Trebufork-magisk-v0.6.0.zip",
   "changelog": "https://raw.githubusercontent.com/GoldenWarriorM/trebufork/main/magisk/changelog.md"
 }
